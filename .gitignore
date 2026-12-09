@@ -1,0 +1,25 @@
+# Geçici ve yedek veri dosyaları (ana veri seti hariç)
+dataset_pilot_backup.csv
+*.log
+
+# Python önbellek ve sanal ortam dosyaları
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Jupyter Notebook geçici dosyaları
+.ipynb_checkpoints/
+
+# Eğitilmiş büyük model ağırlıkları (ileride gerekirse hariç tutabilirsin)
+# *.pkl
+# *.joblib
+# *.h5
+
+# Sistem ve IDE dosyaları
+.DS_Store
+.vscode/
+.idea/
+.~lock.*
