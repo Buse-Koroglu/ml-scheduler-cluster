@@ -305,4 +305,4 @@ def run_collection(num_rounds=100):
 
 
 if __name__ == "__main__":
-    run_collection(num_rounds=1)
+    run_collection(num_rounds=120)
