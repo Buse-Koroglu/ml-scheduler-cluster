@@ -6,6 +6,7 @@ import subprocess  # terminal komutlarını python içinden çalıştırmak içi
 import time
 import requests  # HTTP istekleri için
 from kubernetes import client, config  # python kubernetes client ile Kubernetes API üzerinden iletişim için
+from kubernetes.client.exceptions import ApiException  # geçici API hatalarını (etcd timeout vb.) yakalamak için
 
 # 1. kubernetes configurations
 config.load_kube_config()  # local kubeconfig bilgileri için
@@ -36,40 +37,62 @@ def get_entry_url():
 ENTRY_URL = get_entry_url()
 
 
-def get_node_metrics():
-    metrics = {}
-    raw = custom_api.list_cluster_custom_object("metrics.k8s.io", "v1beta1", "nodes")
-    for item in raw["items"]:
-        name = item["metadata"]["name"]
-        if name in NODE_SPECS:
-            cpu_str = item["usage"]["cpu"]
-            mem_str = item["usage"]["memory"]
+# CSV dosyası mevcutsa kaldığı en son round_id değerini okur
+def get_last_round_id(csv_path):
+    if not os.path.isfile(csv_path):
+        return 0
+    last_round = 0
+    with open(csv_path, mode="r", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            try:
+                last_round = max(last_round, int(row["round_id"]))
+            except (ValueError, KeyError):
+                continue
+    return last_round
 
-            # nano/micro/milli CPU transition -> millicores (m)
-            if cpu_str.endswith("n"):
-                cpu_m = int(cpu_str[:-1]) / 1_000_000
-            elif cpu_str.endswith("u"):
-                cpu_m = int(cpu_str[:-1]) / 1_000
-            elif cpu_str.endswith("m"):
-                cpu_m = float(cpu_str[:-1])
-            else:
-                cpu_m = float(cpu_str) * 1000
 
-            # Ki/Mi/Gi RAM transition -> MiB
-            if mem_str.endswith("Ki"):
-                mem_mi = int(mem_str[:-2]) / 1024
-            elif mem_str.endswith("Mi"):
-                mem_mi = float(mem_str[:-2])
-            elif mem_str.endswith("Gi"):
-                mem_mi = float(mem_str[:-2]) * 1024
-            else:
-                mem_mi = int(mem_str) / (1024 * 1024)
+def get_node_metrics(retries=5):
+    for attempt in range(retries):
+        try:
+            metrics = {}
+            raw = custom_api.list_cluster_custom_object("metrics.k8s.io", "v1beta1", "nodes")
+            for item in raw["items"]:
+                name = item["metadata"]["name"]
+                if name in NODE_SPECS:
+                    cpu_str = item["usage"]["cpu"]
+                    mem_str = item["usage"]["memory"]
 
-            metrics[name] = {
-                "cpu_used_m": round(cpu_m, 2),
-                "mem_used_mi": round(mem_mi, 2),
-            }
-    return metrics
+                    # nano/micro/milli CPU transition -> millicores (m)
+                    if cpu_str.endswith("n"):
+                        cpu_m = int(cpu_str[:-1]) / 1_000_000
+                    elif cpu_str.endswith("u"):
+                        cpu_m = int(cpu_str[:-1]) / 1_000
+                    elif cpu_str.endswith("m"):
+                        cpu_m = float(cpu_str[:-1])
+                    else:
+                        cpu_m = float(cpu_str) * 1000
+
+                    # Ki/Mi/Gi RAM transition -> MiB
+                    if mem_str.endswith("Ki"):
+                        mem_mi = int(mem_str[:-2]) / 1024
+                    elif mem_str.endswith("Mi"):
+                        mem_mi = float(mem_str[:-2])
+                    elif mem_str.endswith("Gi"):
+                        mem_mi = float(mem_str[:-2]) * 1024
+                    else:
+                        mem_mi = int(mem_str) / (1024 * 1024)
+
+                    metrics[name] = {
+                        "cpu_used_m": round(cpu_m, 2),
+                        "mem_used_mi": round(mem_mi, 2),
+                    }
+            if len(metrics) == len(WORKERS):
+                return metrics
+        except Exception as e:
+            print(f"[Warning] Metrics API transient error ({e}), retrying in 3s...")
+        time.sleep(3)
+    raise RuntimeError("Metrics API failed after retries.")
 
 
 def stop_all_stress():
@@ -86,7 +109,7 @@ def apply_random_stress():
     stress_levels = {}
     choices = [0.0, 0.25, 0.50, 0.70]
     for w, spec in NODE_SPECS.items():
-        # Random per-node load profile: 0% (idle), 25%, 50%, 70% 
+        # Random per-node load profile: 0% (idle), 25%, 50%, 70%
         load_ratio = random.choice(choices)
         stress_levels[w] = load_ratio
         if load_ratio > 0:
@@ -98,7 +121,7 @@ def apply_random_stress():
             cmd = [
                 "docker", "exec", "-d", w,
                 "stress-ng", "--cpu", str(cpu_workers), "--cpu-load", str(cpu_load_pct),
-                "--vm", "1", "--vm-bytes", f"{vm_mb}M", "--timeout", "1800s",
+                "--vm", "1", "--vm-bytes", f"{vm_mb}M", "--vm-keep", "--timeout", "1800s",
             ]
             subprocess.run(cmd, check=True)
     # Brief wait so metrics-server reflects the new load (default scrape interval is 16s)
@@ -190,68 +213,86 @@ def build_pod_manifests(db_node, backend_node, frontend_node):
 
 
 # cleaning our pods
-def cleanup_pods():
-    for pod_name in ["frontend-pod", "backend-pod", "db-pod"]:
+def cleanup_pods(retries=5):
+    for attempt in range(retries):
         try:
-            v1.delete_namespaced_pod(
-                name=pod_name,
-                namespace=NAMESPACE,
-                grace_period_seconds=0,
-            )
-        except client.exceptions.ApiException as e:
-            if e.status != 404:
-                raise
+            for pod_name in ["frontend-pod", "backend-pod", "db-pod"]:
+                try:
+                    v1.delete_namespaced_pod(
+                        name=pod_name,
+                        namespace=NAMESPACE,
+                        grace_period_seconds=0,
+                    )
+                except ApiException as e:
+                    if e.status != 404:
+                        raise
 
-    # be sure for the pods and service records are removed from API
-    while True:
-        pods = v1.list_namespaced_pod(namespace=NAMESPACE).items
-        active = [
-            p.metadata.name
-            for p in pods
-            if p.metadata.name in {"db-pod", "backend-pod", "frontend-pod"}
-        ]
-        if not active:
-            break
-        time.sleep(0.2)
+            # be sure for the pods and service records are removed from API
+            while True:
+                pods = v1.list_namespaced_pod(namespace=NAMESPACE).items
+                active = [
+                    p.metadata.name
+                    for p in pods
+                    if p.metadata.name in {"db-pod", "backend-pod", "frontend-pod"}
+                ]
+                if not active:
+                    break
+                time.sleep(0.2)
 
-    for svc_name in ["frontend-service", "backend-service", "postgres-service"]:
-        while True:
-            ep = v1.read_namespaced_endpoints(name=svc_name, namespace=NAMESPACE)
-            if not ep.subsets:
-                break
-            time.sleep(0.15)
-    time.sleep(0.3)
+            for svc_name in ["frontend-service", "backend-service", "postgres-service"]:
+                while True:
+                    ep = v1.read_namespaced_endpoints(name=svc_name, namespace=NAMESPACE)
+                    if not ep.subsets:
+                        break
+                    time.sleep(0.15)
+            time.sleep(0.3)
+            return
+        except ApiException as e:
+            print(f"[Warning] Transient API error in cleanup ({e.status}), retrying in 4s...")
+            time.sleep(4)
+
 
 # measuring for one placement combination and http response time
-def measure_placement(db_node, backend_node, frontend_node):
-    db_pod, backend_pod, frontend_pod = build_pod_manifests(
-        db_node, backend_node, frontend_node
-    )
-
-    start_time = time.perf_counter()
-    v1.create_namespaced_pod(namespace=NAMESPACE, body=db_pod)
-    v1.create_namespaced_pod(namespace=NAMESPACE, body=backend_pod)
-    v1.create_namespaced_pod(namespace=NAMESPACE, body=frontend_pod)
-
-    time.sleep(0.5) # container startup protection time
-
-    # wait for the first successful HTTP 200 response
-    deadline = start_time + 60.0
-    while time.perf_counter() < deadline:
+def measure_placement(db_node, backend_node, frontend_node, max_retries=4):
+    for attempt in range(1, max_retries + 1):
         try:
-            resp = requests.get(ENTRY_URL, timeout=1.0)
-            if resp.status_code == 200 and "Test App Ready" in resp.text:
-                elapsed = time.perf_counter() - start_time
-                return round(elapsed, 4), "success"
-        except Exception:
-            pass
-        time.sleep(0.15)
-    return -1.0, "timeout"
+            db_pod, backend_pod, frontend_pod = build_pod_manifests(
+                db_node, backend_node, frontend_node
+            )
+
+            start_time = time.perf_counter()
+            v1.create_namespaced_pod(namespace=NAMESPACE, body=db_pod)
+            v1.create_namespaced_pod(namespace=NAMESPACE, body=backend_pod)
+            v1.create_namespaced_pod(namespace=NAMESPACE, body=frontend_pod)
+
+            time.sleep(0.5)  # container startup protection time
+
+            # wait for the first successful HTTP 200 response
+            deadline = start_time + 60.0
+            while time.perf_counter() < deadline:
+                try:
+                    resp = requests.get(ENTRY_URL, timeout=1.0)
+                    if resp.status_code == 200 and "Test App Ready" in resp.text:
+                        elapsed = time.perf_counter() - start_time
+                        return round(elapsed, 4), "success"
+                except Exception:
+                    pass
+                time.sleep(0.15)
+            return -1.0, "timeout"
+
+        except ApiException as e:
+            print(f"[Warning] K8s API error ({e.status}: {e.reason}) on attempt {attempt}/{max_retries}. Cleaning up and retrying in 5s...")
+            cleanup_pods()
+            time.sleep(5)
+
+    return -1.0, "api_error"
 
 
 # Main Data Collector
-def run_collection(num_rounds=100):
+def run_collection(num_rounds=120):
     file_exists = os.path.isfile(CSV_FILE)
+    start_round = get_last_round_id(CSV_FILE) + 1
+
     headers = [
         "timestamp", "round_id", "db_node", "backend_node", "frontend_node",
         "w1_cpu_cap", "w1_mem_cap", "w1_cpu_used_m", "w1_mem_used_mi", "w1_stress",
@@ -270,7 +311,7 @@ def run_collection(num_rounds=100):
 
         try:
             cleanup_pods()
-            for r in range(1, num_rounds + 1):
+            for r in range(start_round, num_rounds + 1):
                 print(f"\n--- Round {r}/{num_rounds}: Applying new stress-ng load profile ---")
                 stress_levels = apply_random_stress()
                 random.shuffle(all_combinations)  # Shuffles every 64 combinations
