@@ -4,7 +4,7 @@ import numpy as np
 # ==============================================================================
 # 1. LOAD RAW DATA & CHECK COMPLETENESS
 # ==============================================================================
-df_raw = pd.read_csv("dataset_raw.csv")
+df_raw = pd.read_csv("data/raw/dataset_raw.csv")
 print(f"[1/4] Raw dataset loaded: {len(df_raw)} rows, {df_raw.shape[1]} columns.")
 
 expected_per_round = 64
@@ -112,9 +112,9 @@ assert df_clean.isna().sum().sum() == 0, "CRITICAL: NaN values detected in clean
 # 4. EXPORT DATASETS
 # ==============================================================================
 print("\n[4/4] All sanity checks passed successfully!")
-df_clean.to_csv("dataset_clean.csv", index=False)
-df_anomalies.to_csv("timeouts_and_anomalies.csv", index=False)
+df_clean.to_csv("data/processed/dataset_clean.csv", index=False)
+df_anomalies.to_csv("data/processed/timeouts_and_anomalies.csv", index=False)
 
-print("      -> Saved 'dataset_clean.csv'.")
-print("      -> Saved 'timeouts_and_anomalies.csv'.")
+print("      -> Saved 'data/processed/dataset_clean.csv'.")
+print("      -> Saved 'data/processed/timeouts_and_anomalies.csv'.")
 print("      Next step: GroupShuffleSplit (grouped by round_id) and ColumnTransformer preprocessing.")

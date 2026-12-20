@@ -14,7 +14,7 @@ v1 = client.CoreV1Api()  # pod, node, service gibi temel kaynakları yönetmek i
 custom_api = client.CustomObjectsApi()  # CRD ile tanımlanan özel kaynakları yönetmek için
 
 NAMESPACE = "default"
-CSV_FILE = "dataset_clean.csv"
+CSV_FILE = "data/raw/dataset_raw.csv"
 
 # Worker Nodes Capacities
 NODE_SPECS = {
